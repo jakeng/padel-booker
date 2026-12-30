@@ -1,0 +1,37 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>com.padel-booker.YYYY-MM-DD</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>/usr/bin/caffeinate</string>
+		<string>-i</string>
+		<string>/path/to/python3</string>
+		<string>-B</string>
+		<string>book.py</string>
+		<string>book</string>
+		<string>--date</string>
+		<string>YYYY-MM-DD</string>
+		<string>--times</string>
+		<string>17:30,18:00,18:30,19:00</string>
+		<string>--duration</string>
+		<string>90</string>
+		<string>--courts</string>
+		<string>7</string>
+		<string>--max-price</string>
+		<string>1440</string>
+		<string>--parallel</string>
+		<string>--live</string>
+	</array>
+	<key>RunAtLoad</key>
+	<true/>
+	<key>StandardErrorPath</key>
+	<string>/path/to/padel-booker/YYYY-MM-DD.log</string>
+	<key>StandardOutPath</key>
+	<string>/path/to/padel-booker/YYYY-MM-DD.log</string>
+	<key>WorkingDirectory</key>
+	<string>/path/to/padel-booker</string>
+</dict>
+</plist>

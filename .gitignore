@@ -1,0 +1,12 @@
+# personal: job files and logs, one per playing date
+com.padel-booker.*.plist
+!com.padel-booker.example.plist
+*.log
+
+__pycache__/
+.DS_Store
+.env*
+.claude/settings.local.json
+
+# local project notes
+CLAUDE.md
