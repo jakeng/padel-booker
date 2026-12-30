@@ -275,7 +275,7 @@ class Opening(unittest.TestCase):
         api.courts.side_effect = [good, refresh_error or good]
         api.warm_up.side_effect = lambda: ev.append(("warm", (now[0] - opens).total_seconds()))
         def att(*a, **k): ev.append(("try", (now[0] - opens).total_seconds(), len(a[2]))); return ROW
-        a = mock.Mock(date=DAY, times=["19:00"], duration=90, courts=[], only_courts=False, max_price=1500, live=True, parallel=bool(burst))
+        a = mock.Mock(date=DAY, times=["19:00"], duration=90, courts=[], only_courts=False, max_price=1500, live=True, parallel=bool(burst), slots=None)
         with mock.patch.object(b, "datetime", Clock), mock.patch.object(b.time, "sleep", sleep), \
              mock.patch.object(b, "claims", return_value={"exp": 1808828903}), \
              mock.patch.object(b, "rule_changes", return_value=[]), mock.patch.object(b, "attempt", att), \
@@ -384,6 +384,28 @@ class Rules(unittest.TestCase):
         self.assertEqual(len(r), 2); self.assertIn("days ahead is now 21", r[0]); self.assertIn("fixed lengths", r[1])
     def test_failure_warns_instead_of_crashing(self):
         for reply in (b.Unknown("t"), None, {}, {"club": None}, {"bookingAheadSportLimit": 14}): self.assertEqual(len(self.check(reply)), 1)
+
+
+class Slots(unittest.TestCase):
+    def test_exact_pairs_in_the_given_order(self):
+        free = ["17:00", "17:30", "18:00", "18:30", "19:00", "19:30"]
+        found = b.candidates([court(n, free) for n in (6, 7, 8)], ["18:30", "17:00"], 90, [], 1500)
+        want = [("18:30", 7), ("17:00", 7), ("18:30", 6)]
+        got = b.in_slots(found, b.slot_list("18:30/7, 17:00/7,18:30/6"))
+        self.assertEqual([(c["start"], c["court"]) for c in got], want)
+        self.assertEqual((b.backup_for(got, 2580), b.backup_for(got, 2579)), (got[1], None))
+    def test_bad_input_is_refused(self):
+        for s in ("18:30", "18:30/x", "18:15/7", "/7", ""):
+            with self.assertRaises(b.argparse.ArgumentTypeError): b.slot_list(s)
+        for extra in ([], ["--times", "19:00", "--slots", "19:00/7"], ["--slots", "19:00/7", "--courts", "7"]):
+            with mock.patch("sys.argv", ["book.py", "book", "--date", "2027-01-13", "--max-price", "1"] + extra), \
+                 contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit): b.main()
+    def test_same_court_backup_must_not_overlap_or_leave_a_short_gap(self):
+        def backup(start, end, n=1):
+            c = dict(PICKS[0], start=start, end=end, court=n); return b.backup_for([PICKS[0], c], 9999) is c
+        self.assertTrue(backup("17:30", "19:00")); self.assertTrue(backup("20:30", "22:00")); self.assertTrue(backup("16:30", "18:00"))
+        self.assertFalse(backup("18:00", "19:30")); self.assertFalse(backup("19:00", "20:30")); self.assertFalse(backup("17:00", "18:30"))
+        self.assertTrue(backup("19:00", "20:30", 2))
 
 
 class Pick(unittest.TestCase):

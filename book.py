@@ -267,7 +267,7 @@ def candidates(courts, times, duration, prefer, max_price, only=False):
                 continue
             if leaves_gap(free, start, end):
                 continue
-            num = int((re.match(r"\s*(\d+)", c["name"]) or [0, 999])[1])
+            num = court_number(c)
             if only and num not in prefer:
                 continue
             rank = prefer.index(num) if num in prefer else len(prefer)
@@ -275,6 +275,16 @@ def candidates(courts, times, duration, prefer, max_price, only=False):
                 "start": hhmm(start), "end": hhmm(end), "court": int(c["id"]),
                 "name": c["name"], "price": sum(need)}))
     return [c for _, c in sorted(out, key=lambda x: x[0])]
+
+
+def court_number(c):
+    return int((re.match(r"\s*(\d+)", c["name"]) or [0, 999])[1])
+
+
+def in_slots(found, slots):
+    """--slots: only these (time, court) pairs, in this order."""
+    return sorted((c for c in found if (c["start"], court_number(c)) in slots),
+                  key=lambda c: slots.index((c["start"], court_number(c))))
 
 
 def payload(c, day, wallet_id, user):
@@ -344,8 +354,15 @@ def ours(api, day, sleep, unsure=True):
 
 
 def backup_for(picks, balance):
-    """Second court for --parallel: the next option on another court, if the balance covers both."""
-    return next((c for c in picks if c["court"] != picks[0]["court"] and picks[0]["price"] + c["price"] <= balance), None)
+    """Second slot for --parallel: the next option that can be booked next to the first, if the balance covers
+    both. On the same court that means no overlap and no short gap between them (gap rule)."""
+    first = picks[0]
+
+    def fits(c):
+        between = max(mins(c["start"]) - mins(first["end"]), mins(first["start"]) - mins(c["end"]))
+        return c["court"] != first["court"] or between == 0 or between >= MIN_BOOKING
+
+    return next((c for c in picks[1:] if fits(c) and first["price"] + c["price"] <= balance), None)
 
 
 def settle(api, day, picks, booked, sleep=time.sleep):
@@ -650,14 +667,16 @@ def book(api, user, a):
             raise Stop(f"You already have a booking that day: {describe(existing[0])}")
         wallet_id, balance = api.wallet()
         found = candidates(api.courts(a.date), upcoming(a.date, a.times), a.duration, a.courts, a.max_price, a.only_courts)
+        if a.slots:
+            found = in_slots(found, a.slots)
         picks = [c for c in found if c["price"] <= balance]
         log(f"Balance {balance:.0f} Kč; {len(found)} matching options, {len(picks)} affordable")
         for c in (picks or found)[:MAX_ATTEMPTS]:
             log(f"  {c['start']}-{c['end']} {c['name']} {c['price']:.0f} Kč")
         if a.parallel and picks:
             c = backup_for(picks, balance)
-            log(f"Backup court: {c['start']}-{c['end']} {c['name']} {c['price']:.0f} Kč; cancelled again if both are booked" if c
-                else "WARNING: no backup court: balance doesn't cover two, or no other court")
+            log(f"Backup: {c['start']}-{c['end']} {c['name']} {c['price']:.0f} Kč; cancelled again if both are booked" if c
+                else "WARNING: no backup: balance doesn't cover two, or no other option fits")
         return wallet_id, found, picks, balance
 
     for w in rule_changes(api):
@@ -725,6 +744,16 @@ def time_list(s):
     return out
 
 
+def slot_list(s):
+    out = []
+    for part in s.split(","):
+        t, _, n = part.strip().partition("/")
+        if not n.isdigit():
+            raise argparse.ArgumentTypeError("use time/court, e.g. 18:30/7,17:00/7,18:30/6")
+        out.append((time_list(t)[0], int(n)))
+    return out
+
+
 def one_time(s):
     return time_list(s)[0]
 
@@ -742,18 +771,24 @@ def main():
     f.add_argument("--duration", type=int, choices=(60, 90, 120), default=90)
     b = sub.add_parser("book")
     b.add_argument("--date", type=date.fromisoformat, required=True)
-    b.add_argument("--times", type=time_list, required=True, help="start times, best first")
+    when = b.add_mutually_exclusive_group(required=True)
+    when.add_argument("--times", type=time_list, help="start times, best first")
+    when.add_argument("--slots", type=slot_list, help="exact time/court pairs, best first, e.g. 18:30/7,17:00/7,18:30/6")
     b.add_argument("--duration", type=int, choices=(60, 90, 120), default=90)
     b.add_argument("--courts", type=lambda s: [int(x) for x in s.split(",")], default=[],
                    help="preferred court numbers, best first; then the cheapest other court")
     b.add_argument("--only-courts", action="store_true", help="never book a court not in --courts")
     b.add_argument("--max-price", type=float, required=True, help="Kč for the whole booking")
     b.add_argument("--parallel", action="store_true",
-                   help="at opening, also try a backup court at once; if both are booked, cancel the backup")
+                   help="at opening, also try a backup slot at once; if both are booked, cancel the backup")
     b.add_argument("--live", action="store_true", help="really book and pay")
     a = p.parse_args()
     if a.cmd == "book" and a.only_courts and not a.courts:
         p.error("--only-courts needs --courts")
+    if a.cmd == "book" and a.slots:
+        if a.courts:
+            p.error("--slots already names the courts; leave out --courts")
+        a.times = list(dict.fromkeys(t for t, _ in a.slots))
     try:
         if a.cmd == "login":
             return login()

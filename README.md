@@ -46,11 +46,12 @@ caffeinate -i python3 book.py book --date 2027-01-13 --times 19:00,18:00,20:00 -
 |---|---|
 | `--date` | Day you want to play |
 | `--times` | Start times, best first (`HH:00` or `HH:30`) |
+| `--slots` | Instead of `--times` and `--courts`: exact time/court pairs, best first, e.g. `18:30/7,17:00/7,18:30/6` |
 | `--duration` | `60`, `90` (default) or `120` minutes |
 | `--max-price` | Most you'll pay for the whole booking, in Kč |
 | `--courts` | Preferred court numbers, best first; then the cheapest other court (court 5 last on a tie) |
 | `--only-courts` | Never book a court that isn't in `--courts` |
-| `--parallel` | At midnight, also try a backup court at once (see below) |
+| `--parallel` | At midnight, also try a backup slot at once (see below) |
 | `--live` | Really book and pay |
 
 Booking opens at 00:00, 14 days ahead: Wednesday 13 January opens at midnight as Tuesday 29 December
@@ -63,11 +64,13 @@ courts: popular slots can go within seconds.
 
 ### `--parallel`
 
-At midnight it sends your first choice, a backup court and your first choice again, 0.05 s apart, without
+At midnight it sends your first choice, a backup and your first choice again, 0.05 s apart, without
 waiting for replies. If more than one gets booked, it keeps the one highest on your list and cancels the rest,
 which refunds them to your balance. If one court is slow to answer, it goes on with the next option meanwhile.
 
-- **You need enough balance for two courts.** Otherwise there is no backup, and it waits for slow replies.
+- The backup is the next option on another court, or on the same court if the times don't overlap (or leave a
+  gap under 60 minutes).
+- **You need enough balance for two bookings.** Otherwise there is no backup, and it waits for slow replies.
 - If the log says `STILL 2 BOOKINGS`, cancel one in the app.
 - Don't book the same slots by hand around midnight: the script could mistake yours for its own.
 
