@@ -117,7 +117,7 @@ Cancel in the app at least 24 hours before the start for a full credit refund; l
 | `Top up your balance first` | Add credit in the app |
 | `does not show as paid` | Open the app now and pay or cancel |
 | `STILL 2 BOOKINGS`, `a second booking may still appear` | Check the app and cancel the extra one |
-| `no clear answer` | Check the app before running it again |
+| `no clear answer`, `may have booked` | Check the app before running it again |
 
 ## Remove the saved token
 

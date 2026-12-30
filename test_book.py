@@ -1,4 +1,4 @@
-import base64, contextlib, io, json, subprocess, unittest
+import base64, contextlib, io, json, pathlib, subprocess, tempfile, unittest
 from unittest import mock
 from datetime import date
 import book as b
@@ -92,6 +92,16 @@ class Attempt(unittest.TestCase):
     def test_busy_after_timeout_never_tries_another_court(self):
         f = Fake([b.Unknown("t"), self.BUSY, self.BUSY], [[], [], [ROW]])
         self.assertEqual(run(f, True), ROW); self.assertEqual(set(f.sent), {1})
+    def test_refusal_after_timeout_never_books_another_court(self):
+        for refusal in (self.GONE, b.Rejected(400, "x")):
+            f = Fake([b.Unknown("t"), refusal, OK], [[], [], [ROW]])          # shows up late
+            self.assertEqual(run(f, picks=PICKS[:2]), ROW); self.assertEqual(f.sent, [1, 1])
+            for rows in ([], [[]] + [[dict(ROW, status="unpaid")]] * 3, [[]] + [b.Unknown("t")] * 3):
+                f = Fake([b.Unknown("t"), refusal, OK], rows)
+                with self.assertRaises(b.Stop): run(f, picks=PICKS[:2])
+                self.assertEqual(f.sent, [1, 1])
+    def test_empty_create_reply_still_checks_the_bookings(self):
+        f = Fake([None], [[], [ROW]]); self.assertEqual(run(f), ROW); self.assertEqual(f.sent, [1])
     def test_bookings_unreadable_once_is_retried(self):
         f = Fake([self.BUSY, OK], [b.Unknown("t"), [], [ROW]])
         self.assertEqual(run(f, True), ROW); self.assertEqual(f.sent, [1, 2])
@@ -292,6 +302,14 @@ class Send(unittest.TestCase):
         api = b.Api("t"); conn = mock.Mock(); api.conns = [(b.time.monotonic(), conn)]; conn.getresponse.side_effect = b.http.client.IncompleteRead(b"")
         with self.assertRaises(b.Unknown): api.create({})
 
+    def test_success_without_data(self):
+        for raw in (b'{"success":true}', b'{"success":true,"data":null}'):
+            api = b.Api("t")
+            with mock.patch.object(api, "send", return_value=(200, raw)):
+                self.assertIsNone(api.create({})); api.cancel(5)
+                for read in (api.wallet, api.bookings, lambda: api.courts(DAY)):
+                    with self.assertRaises(b.Unknown): read()
+
     def test_old_connection_is_not_used(self):
         api, old = b.Api("t"), mock.Mock(); api.conns = [(b.time.monotonic() - b.WARM_MAX_AGE_S - 1, old)]
         with mock.patch.object(b.urllib.request, "urlopen", side_effect=OSError("x")) as u, self.assertRaises(b.Unknown): api.create({})
@@ -329,6 +347,23 @@ class Login(unittest.TestCase):
             with self.assertRaises(b.Stop): self.login(reply)
 
 
+class Lock(unittest.TestCase):
+    def test_second_run_for_the_same_date_is_refused(self):
+        def main(day):
+            with mock.patch("sys.argv", ["book.py", "book", "--date", day, "--times", "19:00", "--max-price", "1"]): b.main()
+        def inside(api, user, a):
+            seen.append(a.date.isoformat())
+            if len(seen) == 1:
+                with self.assertRaises(SystemExit): main("2027-01-13")
+                main("2027-01-14")
+        seen = []
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(b, "LOCK_DIR", pathlib.Path(d) / "new" / "dir"), \
+             mock.patch.object(b, "load_token", return_value="t"), mock.patch.object(b, "claims", return_value={"userObj": USER}), \
+             mock.patch.object(b, "book", inside), contextlib.redirect_stdout(io.StringIO()) as out:
+            main("2027-01-13")
+        self.assertEqual(seen, ["2027-01-13", "2027-01-14"]); self.assertIn("already active", out.getvalue())
+
+
 class Upcoming(unittest.TestCase):
     def test_past_starts_dropped_today_only(self):
         now = b.datetime(2027, 1, 13, 18, 30, tzinfo=b.TZ)
@@ -348,7 +383,7 @@ class Rules(unittest.TestCase):
         r = self.check(dict(self.OK, fixDurations=[{"duration": 90}], bookingAheadSportLimit={"padel": 21}))
         self.assertEqual(len(r), 2); self.assertIn("days ahead is now 21", r[0]); self.assertIn("fixed lengths", r[1])
     def test_failure_warns_instead_of_crashing(self):
-        for reply in (b.Unknown("t"), {}, {"club": None}): self.assertEqual(len(self.check(reply)), 1)
+        for reply in (b.Unknown("t"), None, {}, {"club": None}, {"bookingAheadSportLimit": 14}): self.assertEqual(len(self.check(reply)), 1)
 
 
 class Pick(unittest.TestCase):

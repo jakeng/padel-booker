@@ -7,7 +7,7 @@
   python3 book.py free --date 2027-01-13 --from 17:00 --to 20:00   # what can be booked
   python3 book.py book --date 2027-01-13 --times 19:00,18:30 --max-price 1500 [--live]
 """
-import argparse, base64, fcntl, getpass, http.client, json, re, subprocess, sys, tempfile, threading, time
+import argparse, base64, fcntl, getpass, http.client, json, re, subprocess, sys, threading, time
 import urllib.error, urllib.request
 from datetime import date, datetime, timedelta
 from pathlib import Path
@@ -18,6 +18,7 @@ CLUB, COMPANY = 216927, 217
 AHEAD_DAYS = 14            # club policy: bookingAheadSportLimit.padel
 TZ = ZoneInfo("Europe/Prague")
 KEYCHAIN = "padel-booker"
+LOCK_DIR = Path.home() / "Library/Application Support/padel-booker"   # not the temp folder: macOS cleans that
 MIN_BOOKING = 60           # club policy: bookingDuration, minutes
 MAX_ATTEMPTS = 10
 TIME_LIMIT_S = 90          # start no new booking request after this long
@@ -56,6 +57,13 @@ class Rejected(Exception):
 
 class Unknown(Exception):
     """Timeout / 5xx / unreadable reply: the request may have gone through."""
+
+
+def want(value, kind):
+    """A reply of the wrong shape counts as unreadable."""
+    if not isinstance(value, kind):
+        raise Unknown(f"unexpected reply: {str(value)[:200]}")
+    return value
 
 
 def log(msg):
@@ -179,22 +187,23 @@ class Api:
             raise Unknown(repr(e)) from e
         if not isinstance(out, dict) or not out.get("success"):
             raise Unknown(f"unexpected reply: {str(out)[:200]}")
-        return out["data"]
+        return out.get("data")         # may be missing: a create or cancel still went through
 
     def wallet(self):
-        for w in self.call(f"v2/customers/wallet/self?clubId={CLUB}&walletId=")["wallets"]:
+        data = want(self.call(f"v2/customers/wallet/self?clubId={CLUB}&walletId="), dict)
+        for w in want(data.get("wallets"), list):
             if str(w.get("companyId")) == str(COMPANY) and not w.get("corporationId") and w.get("enable"):
                 return w["id"], float(w["walletAmount"])
         raise Stop("No Padel Powers wallet on this account.")
 
     def bookings(self):
-        rows = self.call("customers/my-activity/bookings?additionalBookingTypes=bulk"
-                         "&excludePast=true&limit=100")["rows"]
-        return [b for b in rows if "cancel" not in str(b.get("status")).lower()]
+        data = want(self.call("customers/my-activity/bookings?additionalBookingTypes=bulk"
+                              "&excludePast=true&limit=100"), dict)
+        return [b for b in want(data.get("rows"), list) if "cancel" not in str(b.get("status")).lower()]
 
     def courts(self, day):
-        return self.call("customers/bookings/available-courts", {
-            "date": day.isoformat(), "startTime": "00:00", "endTime": "23:59", "clubId": CLUB})
+        return want(self.call("customers/bookings/available-courts", {
+            "date": day.isoformat(), "startTime": "00:00", "endTime": "23:59", "clubId": CLUB}), list)
 
     def cancel(self, booking_id):
         self.call(f"customers/booking/cancel/{int(booking_id)}", {})
@@ -215,7 +224,7 @@ def rule_changes(api):
                "gap rule hours": f"{p.get('unbookableGapCheckStartTime')}-{p.get('unbookableGapCheckEndTime')}",
                "fixed lengths": bool(p.get("durationGapCheck") or p.get("fixDurations")),
                "cancel hours": str(p.get("bookingCancellationTime"))}
-    except (Unknown, Rejected, KeyError, TypeError, ValueError) as e:
+    except (Unknown, Rejected, AttributeError, KeyError, TypeError, ValueError) as e:
         return [f"could not check the club's booking rules ({e!r})"]
     return [f"club rule changed: {k} is now {now[k]}, expected {v}" for k, v in EXPECTED_RULES.items() if now[k] != v]
 
@@ -501,6 +510,17 @@ def attempt(api, day, picks, wallet_id, user, opening=False, sleep=time.sleep, c
         others = [x for x in list(unsure) if x is not c]
         return not c.get("open") and len(others) <= 1 and sum(x["price"] for x in others) + c["price"] <= balance
 
+    def drop(k):
+        """Give up on a refused pick. Without --parallel nothing cancels an extra booking, so if an unanswered
+        request may be what took the slot, never go on to another court."""
+        if unsure and balance is None:
+            found = wait_paid(api, day, sleep)      # a new booking takes about 2 s to show up
+            if found and found["status"] == "paid":
+                return found
+            raise Stop("Refused, but an earlier request had no clear answer and may have booked. Check the app"
+                       + (f": {describe(found)}." if found else "."))
+        pool.pop(k)
+
     check_first = False
     began = clock()
     for n in range(used, MAX_ATTEMPTS):
@@ -554,7 +574,8 @@ def attempt(api, day, picks, wallet_id, user, opening=False, sleep=time.sleep, c
                     i += 1
                     sleep(QUICK_WAIT_S if n - used < QUICK_TRIES else BUSY_WAIT_S)
             elif TAKEN in e.msg:
-                pool.pop(i)
+                if found := drop(i):
+                    return found
             else:
                 k = tries[id(c)] = tries.get(id(c), 0) + 1
                 if opening and (len(pool) == 1 or k < TRIES_PER_COURT) and still_free(api, day, c):
@@ -562,11 +583,13 @@ def attempt(api, day, picks, wallet_id, user, opening=False, sleep=time.sleep, c
                     log(f"Slot still free, maybe too early; retrying in {wait} s")
                     sleep(wait)
                 else:
-                    pool.pop(i)
+                    if found := drop(i):
+                        return found
                     sleep(BUSY_WAIT_S)
             continue
         # The first real booking (2026-12-28) was paid although isBookingConfirmed was not
         # true in the reply, so the bookings list decides. Never send another create here.
+        r = r if isinstance(r, dict) else {}
         confirmed = r.get("isBookingConfirmed") is True
         found = wait_paid(api, day, sleep, c["start"])
         if found and found["status"] == "paid":
@@ -742,7 +765,8 @@ def main():
         user = claims(api.token)["userObj"]
         if a.cmd == "check":
             return check(api, user)
-        with open(Path(tempfile.gettempdir()) / f"padel-booker-{a.date}.lock", "w") as lock:
+        LOCK_DIR.mkdir(parents=True, exist_ok=True)
+        with open(LOCK_DIR / f"{a.date}.lock", "w") as lock:
             try:
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
