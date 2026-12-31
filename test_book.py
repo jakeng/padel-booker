@@ -122,6 +122,7 @@ class Attempt(unittest.TestCase):
 class Burst(unittest.TestCase):
     """Replies are per court, because the requests run in threads."""
     def setUp(self):
+        p = mock.patch.object(b, "BURST_GAP_S", 0.002); p.start(); self.addCleanup(p.stop)
         for p in PICKS:                # burst() marks the picks
             for k in ("tried", "open", "accepted"): p.pop(k, None)
     BUSY, GONE = Attempt.BUSY, Attempt.GONE
@@ -179,6 +180,10 @@ class Burst(unittest.TestCase):
     def test_fallback_is_quick_and_not_pinned(self):
         self.assertEqual(self.many([self.BUSY] * 9), list(range(1, 8))); self.assertEqual(self.w[:4], [b.QUICK_WAIT_S] * 4)
         self.assertEqual(self.many([self.BUSY] * 9, unsure=[1], balance=3000), list(range(1, 8)))
+    def test_repeat_tries_on_held_slots_are_spread_out(self):
+        picks = [dict(PICKS[0], court=n, name=str(n)) for n in (1, 2, 3)]; w, f = [], Fake([self.BUSY] * 9)
+        with self.assertRaises(b.Stop): b.attempt(f, DAY, picks, "w", USER, True, sleep=w.append, used=2, balance=2000)
+        self.assertEqual((f.sent, w), ([1, 2, 3, 1, 2, 3, 1, 2], [b.QUICK_WAIT_S] * 3 + [b.HELD_WAIT_S] * 5))
     def test_unsure_stays_put_without_money_for_two(self):
         self.assertEqual(set(self.many([self.BUSY] * 9, unsure=[1], balance=2000)), {1})
     def test_never_more_than_two_unanswered_courts(self):
@@ -193,12 +198,29 @@ class Burst(unittest.TestCase):
             f.create = create; b.burst(f, DAY, PICKS, "w", USER, 3000, sleep=w.append); self.assertEqual(10 in w, want)
     def test_refresh_drops_gone_and_gap_slots(self):
         f = Fake([]); full = ["19:00", "19:30", "20:00"]
-        f.courts = lambda d: [court(1, full), court(2, full[:2]), court(3, ["18:30"] + full)]
-        self.assertEqual(b.still_offered(f, DAY, PICKS), [PICKS[0]])
-        f.courts = lambda d: []; self.assertEqual(b.still_offered(f, DAY, PICKS), [])
-        f.courts = mock.Mock(side_effect=b.Unknown("t")); self.assertEqual(b.still_offered(f, DAY, PICKS), PICKS)
-        f.courts = lambda d: b.threading.Event().wait(1)
-        with mock.patch.object(b, "REFRESH_LIMIT_S", 0.05): self.assertEqual(b.still_offered(f, DAY, PICKS), PICKS)
+        def gone(reply):
+            f.courts = reply; g = b.still_offered(f, DAY, PICKS); b.time.sleep(0.03); return g()
+        self.assertEqual(gone(lambda d: [court(1, full), court(2, full[:2]), court(3, ["18:30"] + full)]), PICKS[1:])
+        self.assertEqual(gone(lambda d: []), PICKS)
+        self.assertIsNone(gone(mock.Mock(side_effect=b.Unknown("t")))); self.assertIsNone(gone(lambda d: b.threading.Event().wait(1)))
+    def test_refresh_is_applied_when_it_arrives_without_losing_our_place(self):
+        picks = [dict(PICKS[0], court=n, name=str(n)) for n in range(1, 7)]; f = Fake([self.BUSY] * 9); n = [0]
+        def gone(): n[0] += 1; return [picks[0], picks[2]] if n[0] == 3 else None
+        with self.assertRaises(b.Stop): b.attempt(f, DAY, picks, "w", USER, True, sleep=lambda s: None, used=3, balance=3000, gone=gone)
+        self.assertEqual(f.sent, [1, 2, 4, 5, 6, 2, 4])
+    def test_clear_refusals_do_not_wait_for_the_bookings(self):
+        with mock.patch.object(b, "on_day", side_effect=AssertionError("read")):
+            self.assertEqual(self.go([self.BUSY] * 2, [self.GONE])[0], [])
+            self.assertEqual(len(self.many([self.BUSY] * 2 + [self.GONE] * 9, balance=3000)), 7)
+    def test_requests_leave_on_time_and_never_early(self):
+        t, f = [], Fake([]); start = b.time.monotonic() + 0.1
+        def create(body): t.append(b.time.monotonic() - start); raise self.BUSY
+        f.create = create
+        with mock.patch.object(b, "BURST_GAP_S", 0.05): b.burst(f, DAY, PICKS, "w", USER, 3000, start=start)
+        for got, want in zip(t, (0, 0.05, 0.1)): self.assertTrue(want <= got < want + 0.03, t)
+    def test_lead_is_half_the_round_trip_and_capped(self):
+        api = b.Api("t"); self.assertEqual(api.lead(), 0)
+        for trips, want in (([0.05, 0.03], 0.01), ([0.004], 0), ([2.0], b.MAX_LEAD_S)): api.trips = trips; self.assertAlmostEqual(api.lead(), want)
     def late(self, first, backup, rest, rows, balance=3000):
         """Court 1 = first choice (list of (gate or None, reply)), court 2 = backup, others answer from rest."""
         picks = [dict(PICKS[0], court=n, name=str(n)) for n in range(1, 7)]; f = Fake(rest, rows); lock = b.threading.Lock()
@@ -264,7 +286,7 @@ class Burst(unittest.TestCase):
 
 class Opening(unittest.TestCase):
     """Runs book() against a fake clock around midnight."""
-    def go(self, refresh_error=None, burst=None):
+    def go(self, refresh_error=None, burst=None, wallets=None):
         opens = b.datetime(2026, 12, 30, tzinfo=b.TZ); now = [opens - b.timedelta(seconds=60)]; ev = []
         class Clock(b.datetime):
             @classmethod
@@ -272,8 +294,9 @@ class Opening(unittest.TestCase):
         def sleep(s): now[0] += b.timedelta(seconds=max(s, 0.0005))
         api = mock.Mock(token="t"); api.bookings.return_value = []; api.wallet.return_value = ("w", 5000.0)
         good = [court(1, ["19:00", "19:30", "20:00"])]
-        api.courts.side_effect = [good, refresh_error or good]
-        api.warm_up.side_effect = lambda: ev.append(("warm", (now[0] - opens).total_seconds()))
+        api.courts.side_effect = [good] + ([refresh_error] * 50 if refresh_error else [good])
+        if wallets: api.wallet.side_effect = [("w", float(x)) for x in wallets]
+        api.lead.return_value = 0.02; api.conns = []; api.warm_up.side_effect = lambda: ev.append(("warm", (now[0] - opens).total_seconds()))
         def att(*a, **k): ev.append(("try", (now[0] - opens).total_seconds(), len(a[2]))); return ROW
         a = mock.Mock(date=DAY, times=["19:00"], duration=90, courts=[], only_courts=False, max_price=1500, live=True, parallel=bool(burst), slots=None)
         with mock.patch.object(b, "datetime", Clock), mock.patch.object(b.time, "sleep", sleep), \
@@ -286,8 +309,11 @@ class Opening(unittest.TestCase):
         (_, w), (_, t, n) = self.go()
         self.assertTrue(-b.WARM_UP_S - 0.1 <= w < 0); self.assertTrue(0 <= t < 0.03, t); self.assertEqual(n, 1)
     def test_parallel_uses_burst_then_falls_back(self):
-        self.assertEqual([e[0] for e in self.go(burst=lambda *a: ([ROW, ROW], [], 3, []))], ["warm"])
-        self.assertEqual([e[0] for e in self.go(burst=lambda *a: ([], a[2], 3, [a[2][0]]))], ["warm", "try"])
+        self.assertEqual([e[0] for e in self.go(burst=lambda *a, **k: ([ROW, ROW], [], 3, []))], ["warm"])
+        self.assertEqual([e[0] for e in self.go(burst=lambda *a, **k: ([], a[2], 3, [a[2][0]]))], ["warm", "try"])
+    def test_low_balance_waits_for_a_top_up(self):
+        self.assertEqual([e[0] for e in self.go(wallets=[100, 5000])], ["warm", "try"])
+        with self.assertRaisesRegex(b.Stop, "Balance too low"): self.go(wallets=[100, 100])
     def test_failed_refresh_does_not_end_the_job(self):
         self.assertEqual(self.go(b.Unknown("t"))[-1][2], 1)
 

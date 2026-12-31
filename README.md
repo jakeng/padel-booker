@@ -64,7 +64,7 @@ courts: popular slots can go within seconds.
 
 ### `--parallel`
 
-At midnight it sends your first choice, a backup and your first choice again, 0.05 s apart, without
+Requests are timed to arrive right at midnight: your first choice, a backup and your first choice again, 0.05 s apart, without
 waiting for replies. If more than one gets booked, it keeps the one highest on your list and cancels the rest,
 which refunds them to your balance. If one court is slow to answer, it goes on with the next option meanwhile.
 
@@ -117,7 +117,7 @@ Cancel in the app at least 24 hours before the start for a full credit refund; l
 | Message | What to do |
 |---|---|
 | `No token in Keychain`, `Token expires…`, `HTTP 401` | Run `login` |
-| `Top up your balance first` | Add credit in the app |
+| `BALANCE TOO LOW`, `Top up your balance first` | Add credit in the app. A job waiting for midnight checks again at 23:59 |
 | `does not show as paid` | Open the app now and pay or cancel |
 | `STILL 2 BOOKINGS`, `a second booking may still appear` | Check the app and cancel the extra one |
 | `no clear answer`, `may have booked` | Check the app before running it again |

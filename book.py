@@ -7,7 +7,7 @@
   python3 book.py free --date 2027-01-13 --from 17:00 --to 20:00   # what can be booked
   python3 book.py book --date 2027-01-13 --times 19:00,18:30 --max-price 1500 [--live]
 """
-import argparse, base64, fcntl, getpass, http.client, json, re, subprocess, sys, threading, time
+import argparse, base64, fcntl, getpass, http.client, json, re, socket, subprocess, sys, threading, time
 import urllib.error, urllib.request
 from datetime import date, datetime, timedelta
 from pathlib import Path
@@ -24,6 +24,9 @@ MAX_ATTEMPTS = 10
 TIME_LIMIT_S = 90          # start no new booking request after this long
 CREATE_TIMEOUT_S = 15      # then treat the answer as unknown and read the bookings
 FIRST_TRY_S = 0            # seconds after midnight; never negative (the window must be open)
+LEAD_MARGIN_S = 0.005      # --parallel: send early by the network delay minus this, to arrive at midnight, not before
+MAX_LEAD_S = 0.04          # never send earlier than this, whatever was measured
+SPIN_S = 0.2               # busy-wait this long before the first request: sleeping can wake up late
 BURST_GAP_S = 0.05         # --parallel: first choice, backup court, first choice again, this far apart
 WARM_UP_S = 3              # connect this long before opening, so requests go straight out
 WARM_CONNS = 8             # one per request; each is used once
@@ -33,8 +36,8 @@ TRIES_PER_COURT = 3        # for those refusals, if there is another option to m
 QUICK_TRIES = 4            # first tries are close together, later ones spaced out (429)
 QUICK_WAIT_S = 0.1         # after "in progress", before the next option (plus the bookings check)
 BUSY_WAIT_S = 1            # the same, for later tries
+HELD_WAIT_S = 4            # --parallel: when a slot is held for the second time; a hold may still lapse
 HELD_AFTER = 3             # after burst(): try this many other options before a held one again
-REFRESH_LIMIT_S = 2        # after burst(): don't wait longer than this for the new court list
 BUSY = "already in progress"   # someone (or an unanswered request of ours) is booking this slot
 TAKEN = "court_booked"
 AVOID_COURTS = (5,)       # used only if nothing else is as good
@@ -122,7 +125,7 @@ def claims(token):
 # --- API -----------------------------------------------------------------
 class Api:
     def __init__(self, token):
-        self.token, self.conns = token, []
+        self.token, self.conns, self.trips = token, [], []     # trips: measured network round trips, seconds
 
     def warm_up(self, limit=1.5):
         """Connect early; the next calls use these connections. Sends no request, never takes longer than limit."""
@@ -131,6 +134,9 @@ class Api:
             try:
                 conn.connect()
                 self.conns.append((time.monotonic(), conn))
+                began = time.monotonic()
+                with socket.create_connection(conn.sock.getpeername()[:2], timeout=limit):
+                    self.trips.append(time.monotonic() - began)
             except OSError:
                 pass
         threads = [threading.Thread(target=connect, daemon=True) for _ in range(WARM_CONNS)]
@@ -141,6 +147,10 @@ class Api:
             t.join(max(0, end - time.monotonic()))
         if not self.conns:
             log("Early connection failed; connecting at opening instead")
+
+    def lead(self):
+        """How long before midnight to send, so that the request arrives just after it."""
+        return min(MAX_LEAD_S, max(0, min(self.trips, default=0) / 2 - LEAD_MARGIN_S))
 
     def send(self, path, data, headers, timeout):
         """Returns (status, body)."""
@@ -399,11 +409,20 @@ def wait_open(picks):
         time.sleep(0.05)
 
 
-def burst(api, day, picks, wallet_id, user, balance, sleep=time.sleep):
+def wait_until(moment, spin):
+    """Sleep, then busy-wait for the last bit. moment: time.monotonic()."""
+    while (left := moment - time.monotonic()) > spin:
+        time.sleep(left - spin)
+    while time.monotonic() < moment:
+        pass
+
+
+def burst(api, day, picks, wallet_id, user, balance, sleep=time.sleep, start=None):
     """--parallel: first choice, backup court, first choice again, without waiting for replies. Can book
     and pay for more than one; see settle(). Sends nothing more itself. Doesn't wait for a slow reply if only
     one court is still in doubt and another can be tried: that court is then in the returned unsure list, and
     leaves it by itself once refused. c["open"]: requests under way; c["accepted"]: the club said yes.
+    start: when to send the first one (time.monotonic()); default now.
     Returns (bookings, picks left, tries used, picks that may still turn out to be booked)."""
     first, backup = picks[0], backup_for(picks, balance)
     shots = [first, backup, first] if backup else [first, first]
@@ -415,9 +434,15 @@ def burst(api, day, picks, wallet_id, user, balance, sleep=time.sleep):
     def in_doubt(c):
         return any(x is c and not isinstance(e, Rejected) for x, e in zip(shots, replies))
 
+    start = time.monotonic() if start is None else start
+    late = [0.0] * len(shots)
+
     def fire(k, c):
+        body, moment = payload(c, day, wallet_id, user), start + k * BURST_GAP_S
+        wait_until(moment, SPIN_S if k == 0 else BURST_GAP_S / 2)       # one thread spins at a time
+        late[k] = time.monotonic() - moment
         try:
-            reply = api.create(payload(c, day, wallet_id, user))
+            reply = api.create(body)
         except Exception as e:
             reply = e if isinstance(e, Rejected) else Unknown(repr(e))
         log(f"Request {k + 1} answered: " + (str(reply) if isinstance(reply, Exception) else "accepted"))
@@ -439,11 +464,12 @@ def burst(api, day, picks, wallet_id, user, balance, sleep=time.sleep):
             return False               # may mean that the unanswered one has booked
         return any(c not in courts and doubt[0]["price"] + c["price"] <= balance for c in picks)
 
-    for k, c in enumerate(shots):
-        if k:
-            sleep(BURST_GAP_S)
+    for k, c in enumerate(shots):      # started early; each waits for its own moment
         threading.Thread(target=fire, args=(k, c), daemon=True).start()
-        log(f"Request {k + 1}: {c['start']}-{c['end']} {c['name']} {c['price']:.0f} Kč")
+    wait_until(start + len(shots) * BURST_GAP_S, 0)
+    for k, c in enumerate(shots):
+        log(f"Request {k + 1}: {c['start']}-{c['end']} {c['name']} {c['price']:.0f} Kč"
+            f" (sent {k * BURST_GAP_S:.2f} s after the first, {late[k] * 1000:.0f} ms late)")
     with changed:
         changed.wait_for(lambda: None not in replies or move_on(), CREATE_TIMEOUT_S + 2)
         early = None in replies and move_on()
@@ -459,9 +485,11 @@ def burst(api, day, picks, wallet_id, user, balance, sleep=time.sleep):
     if early:                          # attempt() reads the bookings before it sends anything
         log("One reply is slow; going on with the next option meanwhile")
         return [], left, len(shots), unsure
+    # A clear refusal books nothing, so then don't lose time reading the bookings: that took over 8 s on 2026-12-31.
     maybe = bool(accepted or unsure)
+    hint = any(x in e.msg for e in refused for x in STOP_ERRORS)       # says there is a booking after all
     found, read = [], False
-    for k in range(2 if unsure and not accepted else 4):     # attempt() checks again before each request
+    for k in range(0 if not maybe and not hint else 2 if unsure and not accepted else 4):     # attempt() checks again before each request
         if maybe or k:
             sleep(1.5 if maybe else 0.5)
         try:
@@ -489,7 +517,8 @@ def burst(api, day, picks, wallet_id, user, balance, sleep=time.sleep):
 
 
 def still_offered(api, day, picks):
-    """Drop picks that are gone, or now break the gap rule. Keeps them all if the list isn't back in time."""
+    """Which picks are still free and keep to the gap rule? Reads in the background; the returned function
+    gives the list of picks that aren't, or None while it isn't known (yet)."""
     out = []
 
     def read():
@@ -503,23 +532,18 @@ def still_offered(api, day, picks):
         except Exception as e:
             log(f"Could not refresh the courts ({e!r})")
 
-    t = threading.Thread(target=read, daemon=True)
-    t.start()
-    t.join(REFRESH_LIMIT_S)
-    if not out or out[-1] is not None:
-        log("Keeping the options found earlier")
-        return picks
-    log(f"{len(out) - 1} of {len(picks)} options still free")
-    return out[:-1]
+    threading.Thread(target=read, daemon=True).start()
+    return lambda: [c for c in picks if not any(c is x for x in out)] if out and out[-1] is None else None
 
 
 def attempt(api, day, picks, wallet_id, user, opening=False, sleep=time.sleep, clock=time.monotonic,
-            used=0, unsure=None, balance=None):
+            used=0, unsure=None, balance=None, gone=None):
     """Try picks until one is booked. One request at a time; bookings are read before the next
     request whenever an earlier one might have gone through.
     used: tries already made by burst(). unsure: picks whose request had no clear answer; added to here.
     balance: only with --parallel. Then an unanswered request doesn't tie us to its court: another one may
-    be tried if the balance covers both, because settle() cancels the extra booking."""
+    be tried if the balance covers both, because settle() cancels the extra booking.
+    gone: from still_offered(); options are dropped as soon as it knows."""
     pool, i, tries, n = list(picks), 0, {}, used - 1
     unsure = [] if unsure is None else unsure
 
@@ -538,9 +562,13 @@ def attempt(api, day, picks, wallet_id, user, opening=False, sleep=time.sleep, c
                        + (f": {describe(found)}." if found else "."))
         pool.pop(k)
 
-    check_first = False
+    check_first, seen_held = False, set()
     began = clock()
     for n in range(used, MAX_ATTEMPTS):
+        if gone and (lost := gone()) is not None:
+            log(f"Court list refreshed: {len(lost)} options gone")
+            at = pool[i % len(pool):] + pool[:i % len(pool)] if pool else []     # keep our place in the list
+            pool, i, gone = [c for c in at if not any(c is x for x in lost)], 0, None
         if not pool or clock() - began > TIME_LIMIT_S:
             break
         if (unsure or check_first) and (found := ours(api, day, sleep, bool(unsure))):
@@ -584,12 +612,14 @@ def attempt(api, day, picks, wallet_id, user, opening=False, sleep=time.sleep, c
             if e.code == 429:
                 sleep(10)
             elif BUSY in e.msg.lower():
-                check_first = True
+                check_first = balance is None      # with --parallel a clear refusal needs no check
                 if unsure and balance is None:     # may be our own request: don't touch another court
                     sleep(3)
                 else:                  # held by someone else: next option, come back to this one later
                     i += 1
-                    sleep(QUICK_WAIT_S if n - used < QUICK_TRIES else BUSY_WAIT_S)
+                    again = balance is not None and id(c) in seen_held
+                    seen_held.add(id(c))
+                    sleep(HELD_WAIT_S if again else QUICK_WAIT_S if n - used < QUICK_TRIES else BUSY_WAIT_S)
             elif TAKEN in e.msg:
                 if found := drop(i):
                     return found
@@ -688,31 +718,44 @@ def book(api, user, a):
     if not a.live:
         log("DRY RUN: nothing booked. Add --live to book.")
         return
-    if not picks:
-        raise Stop("Top up your balance first." if found else "No free court matches.")
     opening = now < opens
+    if not picks and not (opening and found):
+        raise Stop("Top up your balance first." if found else "No free court matches.")
+    if not picks:
+        log(f"WARNING: BALANCE TOO LOW. Top up to at least {min(c['price'] for c in found):.0f} Kč before "
+            f"{opens - timedelta(minutes=1):%a %d %b %H:%M}, or nothing will be booked. Checked again then.")
     if opening:
         log("Waiting. Keep this window open and the Mac awake.")
         while (left := (opens - datetime.now(TZ)).total_seconds()) > 45:
             time.sleep(min(left - 45, 30))
-        try:
-            wallet_id, found, picks, balance = prepare()  # refresh just before opening
-        except (Unknown, Rejected) as e:
-            log(f"Could not refresh ({e}); using the options found earlier")
+        while True:
+            try:
+                wallet_id, found, picks, balance = prepare()  # refresh just before opening
+                break
+            except (Unknown, Rejected) as e:
+                log(f"Could not refresh ({e})")
+                if (opens - datetime.now(TZ)).total_seconds() < 25:
+                    log("Using the options found earlier")
+                    break
+                time.sleep(2)
         if not picks:
-            raise Stop("No affordable court left.")
+            raise Stop("Balance too low; nothing booked." if found else "No matching court left.")
         while (left := (opens - datetime.now(TZ)).total_seconds()) > WARM_UP_S:
             time.sleep(min(left - WARM_UP_S, 0.5))
         api.warm_up()
-        while (left := (opens - datetime.now(TZ)).total_seconds() + FIRST_TRY_S) > 0:
+        if a.parallel:                 # burst() waits for the exact moment itself
+            lead = api.lead()
+            start = time.monotonic() + (opens - datetime.now(TZ)).total_seconds() + FIRST_TRY_S - lead
+            log(f"{len(api.conns)} connections ready; sending {lead * 1000:.0f} ms early to arrive at opening time")
+        while not a.parallel and (left := (opens - datetime.now(TZ)).total_seconds() + FIRST_TRY_S) > 0:
             time.sleep(min(left / 2, 0.5) if left > 0.005 else 0)   # halving avoids oversleeping
     if not (opening and a.parallel):
         log("BOOKED: " + describe(attempt(api, a.date, picks, wallet_id, user, opening)))
         return
-    booked, left, used, unsure = burst(api, a.date, picks, wallet_id, user, balance)
+    booked, left, used, unsure = burst(api, a.date, picks, wallet_id, user, balance, start=start)
     if not booked:
-        left = still_offered(api, a.date, left)
-        booked = [attempt(api, a.date, left, wallet_id, user, opening, used=used, unsure=unsure, balance=balance)]
+        booked = [attempt(api, a.date, left, wallet_id, user, opening, used=used, unsure=unsure, balance=balance,
+                          gone=still_offered(api, a.date, left))]
     wait_open(unsure)
     if unsure:                         # another request may have booked a second court meanwhile
         for _ in range(4):

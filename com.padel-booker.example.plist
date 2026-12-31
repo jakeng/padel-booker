@@ -33,5 +33,7 @@
 	<string>/path/to/padel-booker/YYYY-MM-DD.log</string>
 	<key>WorkingDirectory</key>
 	<string>/path/to/padel-booker</string>
+	<key>ProcessType</key>
+	<string>Interactive</string>
 </dict>
 </plist>
