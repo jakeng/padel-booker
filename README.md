@@ -10,6 +10,7 @@ without notice.
 |---|---|
 | `book.py` | The whole script |
 | `test_book.py` | Tests: `python3 test_book.py`. They book nothing and need no network (macOS only: they use a temporary Keychain item) |
+| `test_e2e.py` | End-to-end tests: `python3 test_e2e.py` (2-3 minutes; `-v` shows each scenario). They run the real script against a fake club on your Mac and can't reach the real one |
 | `check_clock.py` | Live test of how accurately the club's clock is measured: `python3 check_clock.py`. Books nothing, needs no login |
 | `com.padel-booker.example.plist` | Template for a background job |
 
