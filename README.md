@@ -10,6 +10,7 @@ without notice.
 |---|---|
 | `book.py` | The whole script |
 | `test_book.py` | Tests: `python3 test_book.py`. They book nothing and need no network (macOS only: they use a temporary Keychain item) |
+| `check_clock.py` | Live test of how accurately the club's clock is measured: `python3 check_clock.py`. Books nothing, needs no login |
 | `com.padel-booker.example.plist` | Template for a background job |
 
 ## Setup
@@ -64,7 +65,8 @@ courts: popular slots can go within seconds.
 
 ### `--parallel`
 
-Requests are timed to arrive right at midnight: your first choice, a backup and your first choice again, 0.05 s apart, without
+About 40 s before midnight the script measures the club's clock with a few harmless requests and aims for the club's
+midnight, not the Mac's (if that fails, it uses the Mac's). Requests are timed to arrive right then: your first choice, a backup and your first choice again, 0.05 s apart, without
 waiting for replies. If more than one gets booked, it keeps the one highest on your list and cancels the rest,
 which refunds them to your balance. If one court is slow to answer, it goes on with the next option meanwhile.
 

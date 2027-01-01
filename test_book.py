@@ -1,4 +1,4 @@
-import base64, contextlib, io, json, pathlib, subprocess, tempfile, unittest
+import base64, contextlib, io, json, pathlib, random, subprocess, tempfile, unittest
 from unittest import mock
 from datetime import date
 import book as b
@@ -257,6 +257,19 @@ class Burst(unittest.TestCase):
         with mock.patch.object(b, "wait_open", lambda u: None), self.assertRaises(b.Stop):
             b.attempt(f, DAY, [picks[1], picks[0]], "w", USER, True, sleep=lambda s: None, used=3, unsure=[picks[0]], balance=3000)
         self.assertEqual(f.sent, [2])
+    def test_late_acceptance_is_clear_once_its_booking_is_there(self):      # as at midnight, 2027-01-01
+        def unclear(first, backup, booked, **extra):
+            gate = b.threading.Event(); b.threading.Timer(0.3, gate.set).start()
+            f, picks, (_, _, _, unsure) = self.late([(gate, first[0]), (None, first[1])], [(None, backup)], [], [[ROW]] * 4)
+            b.wait_open(unsure); [c.update(again=False) for c in picks]; picks[0].update(extra)
+            return [c["court"] for c in b.still_unclear(picks, booked, unsure)]
+        self.assertEqual(unclear([OK, self.BUSY], self.BUSY, [ROW]), [])
+        self.assertEqual(unclear([OK, self.BUSY], self.BUSY, [self.TWO]), [1])              # its booking isn't there
+        self.assertEqual(unclear([OK, self.BUSY], self.BUSY, [dict(ROW, status="unpaid")]), [1])
+        self.assertEqual(unclear([OK, OK], self.BUSY, [ROW]), [1])                          # may be booked twice
+        self.assertEqual(unclear([OK, b.Unknown("t")], self.BUSY, [ROW]), [1])
+        self.assertEqual(unclear([OK, self.BUSY], b.Unknown("t"), [ROW]), [2])              # the backup may still appear
+        self.assertEqual(unclear([OK, self.BUSY], self.BUSY, [ROW], again=True), [1])       # attempt() sent more
     def settle(self, booked, after, error=None, tried=(1, 2)):
         picks = [dict(p, tried=p["court"] in tried) for p in PICKS]; f = Fake([], after); f.cancel = mock.Mock(side_effect=error)
         got = b.settle(f, DAY, picks, booked, sleep=lambda s: None); return got, [c[0][0] for c in f.cancel.call_args_list]
@@ -286,7 +299,7 @@ class Burst(unittest.TestCase):
 
 class Opening(unittest.TestCase):
     """Runs book() against a fake clock around midnight."""
-    def go(self, refresh_error=None, burst=None, wallets=None):
+    def go(self, refresh_error=None, burst=None, wallets=None, clock=None):
         opens = b.datetime(2026, 12, 30, tzinfo=b.TZ); now = [opens - b.timedelta(seconds=60)]; ev = []
         class Clock(b.datetime):
             @classmethod
@@ -296,15 +309,20 @@ class Opening(unittest.TestCase):
         good = [court(1, ["19:00", "19:30", "20:00"])]
         api.courts.side_effect = [good] + ([refresh_error] * 50 if refresh_error else [good])
         if wallets: api.wallet.side_effect = [("w", float(x)) for x in wallets]
-        api.lead.return_value = 0.02; api.conns = []; api.warm_up.side_effect = lambda: ev.append(("warm", (now[0] - opens).total_seconds()))
+        api.lead.return_value = 0.02; api.conns = []; api.trips = [0.036]; api.warm_up.side_effect = lambda: ev.append(("warm", (now[0] - opens).total_seconds()))
         def att(*a, **k): ev.append(("try", (now[0] - opens).total_seconds(), len(a[2]))); return ROW
         a = mock.Mock(date=DAY, times=["19:00"], duration=90, courts=[], only_courts=False, max_price=1500, live=True, parallel=bool(burst), slots=None)
         with mock.patch.object(b, "datetime", Clock), mock.patch.object(b.time, "sleep", sleep), \
              mock.patch.object(b, "claims", return_value={"exp": 1808828903}), \
              mock.patch.object(b, "rule_changes", return_value=[]), mock.patch.object(b, "attempt", att), \
-             mock.patch.object(b, "burst", burst):
+             mock.patch.object(b, "burst", burst), mock.patch.object(b, "club_clock", return_value=clock):
             b.book(api, USER, a)
         return ev
+    def test_first_request_follows_the_clubs_clock(self):
+        def start(clock):
+            got = []; self.go(burst=lambda *a, start, **k: got.append(start - b.time.monotonic()) or ([ROW], [], 3, []), clock=clock); return got[0]
+        none = start(None)
+        for offset in (0.04, -0.04): self.assertAlmostEqual(none - start((offset, 0.01)), offset, delta=0.01)
     def test_connects_early_and_tries_just_after_midnight(self):
         (_, w), (_, t, n) = self.go()
         self.assertTrue(-b.WARM_UP_S - 0.1 <= w < 0); self.assertTrue(0 <= t < 0.03, t); self.assertEqual(n, 1)
@@ -316,6 +334,35 @@ class Opening(unittest.TestCase):
         with self.assertRaisesRegex(b.Stop, "Balance too low"): self.go(wallets=[100, 100])
     def test_failed_refresh_does_not_end_the_job(self):
         self.assertEqual(self.go(b.Unknown("t"))[-1][2], 1)
+
+
+class ClubClock(unittest.TestCase):
+    """A simulated club whose clock is off by a known amount, with uneven delays like the real ones."""
+    def measure(self, offset, rnd, other=None, until=None, fail=None):
+        t, n = [1_800_000_000 + rnd.random()], [0]
+        def sleep(s): t[0] += s + rnd.uniform(0, 0.001)
+        def ask():
+            n[0] += 1
+            if n[0] == fail: raise OSError("gone")
+            t[0] += 0.018 + rnd.expovariate(1 / 0.002) + rnd.uniform(0.001, 0.004)
+            second = int(t[0] + (other if other is not None and n[0] // 2 % 2 else offset))
+            t[0] += 0.018 + rnd.expovariate(1 / 0.002) + (0.08 if rnd.random() < 0.4 else 0)
+            return second
+        got = b.clock_offset(ask, now=lambda: t[0], sleep=sleep, until=until); self.t, self.n = t[0], n[0]; return got
+    def test_finds_a_known_difference(self):
+        rnd, errors, used = random.Random(1), [], 0
+        for _ in range(500):
+            true = rnd.uniform(-0.3, 0.3)
+            if got := self.measure(true, rnd):
+                used += 1; errors.append(abs(got[0] - true)); self.assertLessEqual(errors[-1], got[1] + 0.004)
+        errors.sort(); print(f"\nclub clock, simulated: {used}/500 measured, error median {errors[used // 2] * 1000:.1f} ms, 95% {errors[used * 95 // 100] * 1000:.1f} ms, worst {errors[-1] * 1000:.1f} ms")
+        self.assertGreater(used, 490); self.assertLess(errors[used * 95 // 100], 0.01)
+    def test_gives_up_when_it_cannot_tell(self):
+        rnd = random.Random(2)
+        self.assertIsNone(self.measure(0, rnd, other=0.2)); self.assertIsNone(self.measure(3, rnd))
+        self.assertIsNone(self.measure(0, rnd, fail=1)); self.assertIsNone(self.measure(0, rnd, fail=4))
+    def test_stops_in_time(self):
+        self.measure(0, random.Random(3), until=1_800_000_006); self.assertLess(self.t, 1_800_000_006); self.assertLessEqual(self.n, 13)
 
 
 class Send(unittest.TestCase):

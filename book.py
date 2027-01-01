@@ -10,6 +10,7 @@
 import argparse, base64, fcntl, getpass, http.client, json, re, socket, subprocess, sys, threading, time
 import urllib.error, urllib.request
 from datetime import date, datetime, timedelta
+from email.utils import parsedate_to_datetime
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
@@ -31,6 +32,10 @@ BURST_GAP_S = 0.05         # --parallel: first choice, backup court, first choic
 WARM_UP_S = 3              # connect this long before opening, so requests go straight out
 WARM_CONNS = 8             # one per request; each is used once
 WARM_MAX_AGE_S = 20        # idle connections worked at this age on 2026-12-30
+CLOCK_ROUNDS = 14         # --parallel: compare the club's clock with ours this often, once a second
+CLOCK_STOP_S = 6          # and be done this long before opening
+CLOCK_MAX_SPREAD_S = 0.03 # a less certain result isn't used
+CLOCK_MAX_OFFSET_S = 0.5  # nor a larger difference: then something else is wrong
 RETRY_WAITS = (0.5, 1.5, 3, 5) # at opening: waits after a refusal that may mean "too early"
 TRIES_PER_COURT = 3        # for those refusals, if there is another option to move on to
 QUICK_TRIES = 4            # first tries are close together, later ones spaced out (429)
@@ -222,6 +227,71 @@ class Api:
         return self.call("v3/customers/bookings/create", body, timeout=CREATE_TIMEOUT_S)
 
 
+# --- the club's clock --------------------------------------------------------
+def clock_bounds(samples):
+    """samples: (sent, received, whole second in the reply). Returns (lowest, highest) club clock minus ours.
+    The reply was stamped after the trip there and before the trip back; the fastest reply shows how long those take."""
+    trip = min(e - s for s, e, _ in samples) / 2
+    return max(d - (e - trip) for s, e, d in samples), min(d + 1 - (s + trip) for s, e, d in samples)
+
+
+def clock_offset(ask, rounds=CLOCK_ROUNDS, now=time.time, sleep=time.sleep, until=None):
+    """Club clock minus ours: (offset, spread) in seconds, or None if it can't be told well enough.
+    The club only gives whole seconds, so each request aims for the moment its second changes: the reply
+    tells whether it came before or after, which narrows the range. ask(): the second in one reply."""
+    samples = []
+
+    def sample():
+        sent = now()
+        second = ask()
+        samples.append((sent, now(), second))
+
+    try:
+        sample()
+        for _ in range(rounds):
+            low, high = clock_bounds(samples)
+            trip = min(e - s for s, e, _ in samples)
+            shift = (low + high) / 2 + trip / 2
+            tick = int(now() + shift + 2 * trip + 0.1) + 1 - shift        # when to send
+            if until is not None and tick + 1 > until:
+                break
+            sleep(max(0, tick - 1.5 * trip - 0.02 - now()))
+            sample()                   # a request just before keeps the connection (Wi-Fi) awake
+            sleep(max(0, tick - now()))
+            sample()
+    except (OSError, ValueError, TypeError, http.client.HTTPException):
+        if not samples:
+            return None
+    low, high = clock_bounds(samples)
+    offset, spread = (low + high) / 2, abs(high - low) / 2
+    if high < low - 0.01 or spread > CLOCK_MAX_SPREAD_S or abs(offset) > CLOCK_MAX_OFFSET_S:
+        return None                    # contradictory (several servers?), too vague or implausible
+    return offset, spread
+
+
+def asker(host, method="OPTIONS", path="/customers/bookings/available-courts"):
+    """ask() for clock_offset(). The default is the harmless check browsers send first: no login, no data."""
+    conn = http.client.HTTPSConnection(host, timeout=2)
+    conn.connect()
+
+    def ask():
+        conn.request(method, path, headers={"User-Agent": "padel-booker/1.0", "Origin": "https://" + host,
+                                            "Access-Control-Request-Method": "POST"})
+        r = conn.getresponse()
+        r.read()
+        if r.status == 429:
+            raise ValueError("429")
+        return parsedate_to_datetime(r.getheader("Date")).timestamp()
+    return ask
+
+
+def club_clock(until=None):
+    try:
+        return clock_offset(asker(API.split("/")[2]), until=until)
+    except (OSError, http.client.HTTPException):
+        return None
+
+
 # --- choosing a slot -------------------------------------------------------
 def rule_changes(api):
     """Warnings for club settings that differ from EXPECTED_RULES."""
@@ -375,6 +445,15 @@ def backup_for(picks, balance):
     return next((c for c in picks[1:] if fits(c) and first["price"] + c["price"] <= balance), None)
 
 
+def still_unclear(picks, booked, unsure):
+    """Unsure picks that may still add a booking. One is clear when the club accepted exactly one of its requests,
+    refused the rest, and that booking is there. After any request by attempt(), all stay unclear."""
+    if any(c.get("again") for c in picks):
+        return list(unsure)
+    there = {(b["startTime"][:5], b["courtName"]) for b in booked if b["status"] == "paid"}
+    return [c for c in unsure if not (c.get("once") and (c["start"], c["name"]) in there)]
+
+
 def settle(api, day, picks, booked, sleep=time.sleep):
     """More than one booked: keep the best paid one, cancel the others. Only touches slots this run tried."""
     rank = {(c["start"], c["name"]): i for i, c in reversed(list(enumerate(picks))) if c.get("tried")}
@@ -441,14 +520,18 @@ def burst(api, day, picks, wallet_id, user, balance, sleep=time.sleep, start=Non
         body, moment = payload(c, day, wallet_id, user), start + k * BURST_GAP_S
         wait_until(moment, SPIN_S if k == 0 else BURST_GAP_S / 2)       # one thread spins at a time
         late[k] = time.monotonic() - moment
+        sent = time.monotonic()
         try:
             reply = api.create(body)
         except Exception as e:
             reply = e if isinstance(e, Rejected) else Unknown(repr(e))
-        log(f"Request {k + 1} answered: " + (str(reply) if isinstance(reply, Exception) else "accepted"))
+        log(f"Request {k + 1} answered after {time.monotonic() - sent:.1f} s: " + (str(reply) if isinstance(reply, Exception) else "accepted"))
         with changed:
             replies[k] = reply
             c["accepted"] = c["accepted"] or not isinstance(reply, Exception)
+            mine = [e for x, e in zip(shots, replies) if x is c]
+            c["once"] = (not any(e is None or isinstance(e, Unknown) for e in mine)
+                         and sum(not isinstance(e, Exception) for e in mine) == 1)
             if not in_doubt(c):        # refused after burst() returned
                 unsure[:] = [x for x in unsure if x is not c]
             c["open"] -= 1
@@ -588,7 +671,7 @@ def attempt(api, day, picks, wallet_id, user, opening=False, sleep=time.sleep, c
             if i is None:
                 break
         c = pool[i]
-        c["tried"] = True
+        c["tried"] = c["again"] = True
         log(f"Attempt {n + 1}: {c['start']}-{c['end']} {c['name']} {c['price']:.0f} Kč")
         try:
             r = api.create(payload(c, day, wallet_id, user))
@@ -740,13 +823,22 @@ def book(api, user, a):
                 time.sleep(2)
         if not picks:
             raise Stop("Balance too low; nothing booked." if found else "No matching court left.")
+        offset = 0
+        if a.parallel:
+            if measured := club_clock(opens.timestamp() - CLOCK_STOP_S):
+                offset = measured[0]
+                log(f"The club's clock is {abs(offset) * 1000:.0f} ms {'ahead of' if offset > 0 else 'behind'} ours"
+                    f" (give or take {measured[1] * 1000:.0f} ms); aiming for its midnight")
+            else:
+                log("The club's clock couldn't be measured well enough; using ours")
         while (left := (opens - datetime.now(TZ)).total_seconds()) > WARM_UP_S:
             time.sleep(min(left - WARM_UP_S, 0.5))
         api.warm_up()
         if a.parallel:                 # burst() waits for the exact moment itself
             lead = api.lead()
-            start = time.monotonic() + (opens - datetime.now(TZ)).total_seconds() + FIRST_TRY_S - lead
-            log(f"{len(api.conns)} connections ready; sending {lead * 1000:.0f} ms early to arrive at opening time")
+            start = time.monotonic() + (opens - datetime.now(TZ)).total_seconds() + FIRST_TRY_S - lead - offset
+            log(f"{len(api.conns)} connections ready, round trip {min(api.trips, default=0) * 1000:.0f} ms; sending "
+                f"{(lead + offset) * 1000:+.0f} ms before midnight on our clock, to arrive at opening time")
         while not a.parallel and (left := (opens - datetime.now(TZ)).total_seconds() + FIRST_TRY_S) > 0:
             time.sleep(min(left / 2, 0.5) if left > 0.005 else 0)   # halving avoids oversleeping
     if not (opening and a.parallel):
@@ -757,6 +849,7 @@ def book(api, user, a):
         booked = [attempt(api, a.date, left, wallet_id, user, opening, used=used, unsure=unsure, balance=balance,
                           gone=still_offered(api, a.date, left))]
     wait_open(unsure)
+    unsure = still_unclear(picks, booked, unsure)
     if unsure:                         # another request may have booked a second court meanwhile
         for _ in range(4):
             time.sleep(3)
