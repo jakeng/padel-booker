@@ -220,7 +220,7 @@ class Burst(unittest.TestCase):
         for got, want in zip(t, (0, 0.05, 0.1)): self.assertTrue(want <= got < want + 0.03, t)
     def test_lead_is_half_the_round_trip_and_capped(self):
         api = b.Api("t"); self.assertEqual(api.lead(), 0)
-        for trips, want in (([0.05, 0.03], 0.01), ([0.004], 0), ([2.0], b.MAX_LEAD_S)): api.trips = trips; self.assertAlmostEqual(api.lead(), want)
+        for trips, want in (([0.05, 0.03], 0.015), ([0.112, 0.121, 0.036], 0.018), ([2.0], b.MAX_LEAD_S)): api.trips = trips; self.assertAlmostEqual(api.lead(), want)
     def late(self, first, backup, rest, rows, balance=3000):
         """Court 1 = first choice (list of (gate or None, reply)), court 2 = backup, others answer from rest."""
         picks = [dict(PICKS[0], court=n, name=str(n)) for n in range(1, 7)]; f = Fake(rest, rows); lock = b.threading.Lock()
@@ -322,7 +322,7 @@ class Opening(unittest.TestCase):
         def start(clock):
             got = []; self.go(burst=lambda *a, start, **k: got.append(start - b.time.monotonic()) or ([ROW], [], 3, []), clock=clock); return got[0]
         none = start(None)
-        for offset in (0.04, -0.04): self.assertAlmostEqual(none - start((offset, 0.01)), offset, delta=0.01)
+        for offset in (0.04, -0.04): self.assertAlmostEqual(none - start((offset, 0.01, 0.036)), offset - 0.01, delta=0.008)
     def test_connects_early_and_tries_just_after_midnight(self):
         (_, w), (_, t, n) = self.go()
         self.assertTrue(-b.WARM_UP_S - 0.1 <= w < 0); self.assertTrue(0 <= t < 0.03, t); self.assertEqual(n, 1)
@@ -354,7 +354,7 @@ class ClubClock(unittest.TestCase):
         for _ in range(500):
             true = rnd.uniform(-0.3, 0.3)
             if got := self.measure(true, rnd):
-                used += 1; errors.append(abs(got[0] - true)); self.assertLessEqual(errors[-1], got[1] + 0.004)
+                used += 1; errors.append(abs(got[0] - true)); self.assertLessEqual(errors[-1], got[1] + 0.004); self.assertLess(got[0] - got[1], true + 0.003)     # never early
         errors.sort(); print(f"\nclub clock, simulated: {used}/500 measured, error median {errors[used // 2] * 1000:.1f} ms, 95% {errors[used * 95 // 100] * 1000:.1f} ms, worst {errors[-1] * 1000:.1f} ms")
         self.assertGreater(used, 490); self.assertLess(errors[used * 95 // 100], 0.01)
     def test_gives_up_when_it_cannot_tell(self):

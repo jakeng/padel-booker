@@ -25,14 +25,15 @@ MAX_ATTEMPTS = 10
 TIME_LIMIT_S = 90          # start no new booking request after this long
 CREATE_TIMEOUT_S = 15      # then treat the answer as unknown and read the bookings
 FIRST_TRY_S = 0            # seconds after midnight; never negative (the window must be open)
-LEAD_MARGIN_S = 0.005      # --parallel: send early by the network delay minus this, to arrive at midnight, not before
+LEAD_MARGIN_S = 0          # --parallel: send early by the network delay minus this. 0: aim right at midnight, also if the club's clock
+                           # can't be measured; if it can, book() allows for the uncertainty
 MAX_LEAD_S = 0.04          # never send earlier than this, whatever was measured
 SPIN_S = 0.2               # busy-wait this long before the first request: sleeping can wake up late
 BURST_GAP_S = 0.05         # --parallel: first choice, backup court, first choice again, this far apart
 WARM_UP_S = 3              # connect this long before opening, so requests go straight out
 WARM_CONNS = 8             # one per request; each is used once
 WARM_MAX_AGE_S = 20        # idle connections worked at this age on 2026-12-30
-CLOCK_ROUNDS = 14         # --parallel: compare the club's clock with ours this often, once a second
+CLOCK_ROUNDS = 22         # --parallel: compare the club's clock with ours this often, once a second
 CLOCK_STOP_S = 6          # and be done this long before opening
 CLOCK_MAX_SPREAD_S = 0.03 # a less certain result isn't used
 CLOCK_MAX_OFFSET_S = 0.5  # nor a larger difference: then something else is wrong
@@ -236,7 +237,7 @@ def clock_bounds(samples):
 
 
 def clock_offset(ask, rounds=CLOCK_ROUNDS, now=time.time, sleep=time.sleep, until=None):
-    """Club clock minus ours: (offset, spread) in seconds, or None if it can't be told well enough.
+    """Club clock minus ours: (offset, spread, fastest round trip) in seconds, or None if it can't be told well enough.
     The club only gives whole seconds, so each request aims for the moment its second changes: the reply
     tells whether it came before or after, which narrows the range. ask(): the second in one reply."""
     samples = []
@@ -266,7 +267,7 @@ def clock_offset(ask, rounds=CLOCK_ROUNDS, now=time.time, sleep=time.sleep, unti
     offset, spread = (low + high) / 2, abs(high - low) / 2
     if high < low - 0.01 or spread > CLOCK_MAX_SPREAD_S or abs(offset) > CLOCK_MAX_OFFSET_S:
         return None                    # contradictory (several servers?), too vague or implausible
-    return offset, spread
+    return offset, spread, min(e - s for s, e, _ in samples)
 
 
 def asker(host, method="OPTIONS", path="/customers/bookings/available-courts"):
@@ -826,9 +827,10 @@ def book(api, user, a):
         offset = 0
         if a.parallel:
             if measured := club_clock(opens.timestamp() - CLOCK_STOP_S):
-                offset = measured[0]
-                log(f"The club's clock is {abs(offset) * 1000:.0f} ms {'ahead of' if offset > 0 else 'behind'} ours"
-                    f" (give or take {measured[1] * 1000:.0f} ms); aiming for its midnight")
+                offset = measured[0] - measured[1]     # the late edge: too early is refused, 5 ms late hardly matters
+                api.trips.append(measured[2])      # if Wi-Fi stalls during warm_up(), all its trips are too long
+                log(f"The club's clock is {abs(measured[0]) * 1000:.0f} ms {'ahead of' if measured[0] > 0 else 'behind'} ours"
+                    f" (give or take {measured[1] * 1000:.0f} ms); aiming just after its midnight")
             else:
                 log("The club's clock couldn't be measured well enough; using ours")
         while (left := (opens - datetime.now(TZ)).total_seconds()) > WARM_UP_S:
